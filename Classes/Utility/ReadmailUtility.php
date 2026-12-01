@@ -374,12 +374,11 @@ class ReadmailUtility
         // Content type, first value is supposed to be the mime-type,
         // whatever after the first is something else.
         $outValue['_MIME_TYPE'] = $cTypeParts[0];
-        reset($cTypeParts);
-        next($cTypeParts);
-        while (list(, $v) = each($cTypeParts)) {
-            $reg = '';
+        unset($cTypeParts[0]);
+        foreach ($cTypeParts as $v) {
+            $reg = [];
             preg_match('/([^=]*)="(.*)"/i', $v, $reg);
-            if (trim($reg[1]) && trim($reg[2])) {
+            if (!empty($reg[1]) && !empty($reg[2]) && trim($reg[1]) && trim($reg[2])) {
                 $outValue[strtolower($reg[1])] = $reg[2];
             }
         }
@@ -536,7 +535,7 @@ class ReadmailUtility
                 break;
             default:
                 if (strtolower($mailParts['_CONTENT_TYPE_DAT']['charset']) == 'utf-8') {
-                    $mailParts['CONTENT'] = utf8_decode($mailParts['CONTENT']);
+                    $mailParts['CONTENT'] = mb_convert_encoding($mailParts['CONTENT'], 'ISO-8859-1', 'UTF-8');
                 }
         }
         return $mailParts;

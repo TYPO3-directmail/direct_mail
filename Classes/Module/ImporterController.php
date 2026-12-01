@@ -1,6 +1,8 @@
 <?php
 
-namespace DirectMailTeam\DirectMail;
+declare(strict_types=1);
+
+namespace DirectMailTeam\DirectMail\Module;
 
 /*
  * This file is part of the TYPO3 CMS project.
@@ -15,11 +17,16 @@ namespace DirectMailTeam\DirectMail;
  * The TYPO3 project - inspiring people to share!
  */
 
-use DirectMailTeam\DirectMail\Module\RecipientList;
+use DirectMailTeam\DirectMail\Event\ImporterOutputEvent;
 use DirectMailTeam\DirectMail\Repository\PagesRepository;
 use DirectMailTeam\DirectMail\Repository\SysDmailCategoryRepository;
 use DirectMailTeam\DirectMail\Repository\SysDmailTtAddressCategoryMmRepository;
 use DirectMailTeam\DirectMail\Repository\TtAddressRepository;
+use Psr\EventDispatcher\EventDispatcherInterface;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use TYPO3\CMS\Backend\Template\ModuleTemplateFactory;
+use TYPO3\CMS\Backend\Template\ModuleTemplate;
 use TYPO3\CMS\Backend\Utility\BackendUtility;
 use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
 use TYPO3\CMS\Core\Charset\CharsetConverter;
@@ -27,50 +34,133 @@ use TYPO3\CMS\Core\Context\Context;
 use TYPO3\CMS\Core\Core\Environment;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Localization\LanguageService;
-use TYPO3\CMS\Core\Messaging\FlashMessage;
-use TYPO3\CMS\Core\Messaging\FlashMessageService;
 use TYPO3\CMS\Core\Messaging\FlashMessageQueue;
-use TYPO3\CMS\Core\Resource\DuplicationBehavior;
+use TYPO3\CMS\Core\Resource\DefaultUploadFolderResolver;
+use TYPO3\CMS\Core\Resource\Enum\DuplicationBehavior;
+use TYPO3\CMS\Core\Resource\File;
+use TYPO3\CMS\Core\Resource\Folder;
 use TYPO3\CMS\Core\Resource\ResourceFactory;
+use TYPO3\CMS\Core\SysLog\Type as SystemLogType;
+use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
+use TYPO3\CMS\Core\Type\Bitmask\Permission;
 use TYPO3\CMS\Core\Utility\ArrayUtility;
-use TYPO3\CMS\Core\Utility\File\ExtendedFileUtility;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
+use TYPO3\CMS\Core\Utility\File\ExtendedFileUtility;
 
 /**
  * Recipient list module for tx_directmail extension
  *
  * @author		Ivan-Dharma Kartolo	<ivan.kartolo@dkd.de>
  */
-class Importer
+final class ImporterController extends MainController
 {
-    /**
-     * The GET-Data
-     * @var array
-     */
-    public $indata = [];
-    public $params = [];
+    protected FlashMessageQueue $flashMessageQueue;
 
-    /**
-     * Parent object
-     *
-     * @var RecipientList
-     */
-    public $parent;
+    public function __construct(
+        protected readonly ModuleTemplateFactory $moduleTemplateFactory,
+        protected readonly EventDispatcherInterface $eventDispatcher,
 
-    protected $messageQueue;
+        protected readonly string $moduleName = 'directmail_module_importer',
+        protected readonly string $lllFile = 'LLL:EXT:direct_mail/Resources/Private/Language/locallang_mod2-6.xlf',
 
-    /**
-     * Init the class
-     *
-     * @param $pObj $pObj The parent object
-     */
-    public function init(&$pObj): void
+        protected ?LanguageService $languageService = null,
+        protected ?ServerRequestInterface $request = null,
+        protected ?BackendUserAuthentication $beUser = null,
+
+        protected array $queryParams = [],
+
+        protected string $httpReferer = '',
+        protected string $requestHostOnly = '',
+        protected array $importStep = [],
+        protected array $csvImport = [],
+        protected array $csvFile = [],
+        protected array $indata = []
+    ) {
+    }
+
+    public function handleRequest(ServerRequestInterface $request): ResponseInterface
     {
-        $this->parent = &$pObj;
+        $this->languageService = $this->getLanguageService();
+        $this->flashMessageQueue = $this->getFlashMessageQueue('RecipientListQueue');
+
+        $this->request = $request;
+        $this->queryParams = $request->getQueryParams();
+        $parsedBody = $request->getParsedBody();
+
+        $this->id = (int)($parsedBody['id'] ?? $this->queryParams['id'] ?? 0);
+        $permsClause = $this->getBackendUser()->getPagePermsClause(Permission::PAGE_SHOW);
+        $pageAccess = BackendUtility::readPageAccess($this->id, $permsClause);
+        $this->pageinfo = is_array($pageAccess) ? $pageAccess : [];
+        $this->access = is_array($this->pageinfo) ? true : false;
+
+        $this->beUser = $this->getBackendUser();
+
+        $this->httpReferer = (string)($request->getServerParams()['HTTP_REFERER'] ?? '');
+
+        $normalizedParams = $request->getAttribute('normalizedParams');
+        $this->requestHostOnly = $normalizedParams->getRequestHostOnly();
 
         // get some importer default from pageTS
-        $this->params = BackendUtility::getPagesTSconfig((int)GeneralUtility::_GP('id'))['mod.']['web_modules.']['dmail.']['importer.'] ?? [];
-        $this->messageQueue = $this->getMessageQueue();
+        $this->params = BackendUtility::getPagesTSconfig($this->id)['mod.']['web_modules.']['dmail.']['importer.'] ?? [];
+        $this->importStep = is_array($parsedBody['importStep'] ?? '') ? $parsedBody['importStep'] : [];
+        $this->csvImport = is_array($parsedBody['CSV_IMPORT'] ?? '') ? $parsedBody['CSV_IMPORT'] : [];
+        $this->csvFile = is_array($parsedBody['file'] ?? '') ? $parsedBody['file'] : [];
+
+        $moduleTemplate = $this->moduleTemplateFactory->create($request);
+        return $this->indexAction($moduleTemplate);
+    }
+
+    public function indexAction(ModuleTemplate $view): ResponseInterface
+    {
+        if (($this->id && $this->access) || ($this->isAdmin() && !$this->id)) {
+
+            $module = $this->getModulName();
+
+            if ($module == 'dmail') {
+                // Direct mail module
+                if (($this->pageinfo['doktype'] ?? 0) == 254) {
+                    $data = $this->moduleContent();
+                    $view->assignMultiple(
+                        [
+                            'formcontent' => $data,
+                            'show' => true,
+                        ]
+                    );
+                } elseif ($this->id != 0) {
+                    $message = $this->createFlashMessage(
+                        $this->languageService->sL($this->lllFile . ':dmail_noRegular'),
+                        $this->languageService->sL($this->lllFile . ':dmail_newsletters'),
+                        ContextualFeedbackSeverity::WARNING,
+                        false
+                    );
+                    $this->flashMessageQueue->addMessage($message);
+                }
+            } else {
+                $message = $this->createFlashMessage(
+                    $this->languageService->sL($this->lllFile . ':select_folder'),
+                    $this->languageService->sL($this->lllFile . ':header_recip'),
+                    ContextualFeedbackSeverity::WARNING,
+                    false
+                );
+                $this->flashMessageQueue->addMessage($message);
+                $view->assignMultiple(
+                    [
+                        'dmLinks' => $this->getDMPages($this->moduleName),
+                    ]
+                );
+            }
+        } else {
+            $message = $this->createFlashMessage(
+                $this->languageService->sL($this->lllFile . ':mod.main.no_access'),
+                $this->languageService->sL($this->lllFile . ':mod.main.no_access.title'),
+                ContextualFeedbackSeverity::WARNING,
+                false
+            );
+            $this->flashMessageQueue->addMessage($message);
+            return $view->renderResponse('NoAccess');
+        }
+
+        return $view->renderResponse('Importer');
     }
 
     /**
@@ -78,7 +168,7 @@ class Importer
      *
      * @return	array		HTML form
      */
-    public function displayImport(): array
+    protected function moduleContent(): array
     {
         $output = [
             'title' => '',
@@ -89,7 +179,6 @@ class Importer
                 'fileInfo' => [],
                 'csv' => '',
                 'target' => '',
-                'target_disabled' => '',
                 'newFile' => '',
                 'newFileUid' => 0,
             ],
@@ -154,8 +243,7 @@ class Importer
             ],
         ];
 
-        $beUser = $this->getBeUser();
-        $step = GeneralUtility::_GP('importStep');
+        $step = $this->importStep;
         $defaultConf = [
             'remove_existing' => 0,
             'first_fieldname' => 0,
@@ -164,13 +252,8 @@ class Importer
             'update_unique' => 0,
         ];
 
-        if (GeneralUtility::_GP('CSV_IMPORT')) {
-            $importerConfig = GeneralUtility::_GP('CSV_IMPORT');
-            if ($step['next'] === 'mapping') {
-                $this->indata = $importerConfig + $defaultConf;
-            } else {
-                $this->indata = $importerConfig;
-            }
+        if (!empty($this->csvImport)) {
+            $this->indata = (($step['next'] ?? '') === 'mapping') ? ($this->csvImport + $defaultConf) : $this->csvImport;
         }
 
         if (empty($this->indata)) {
@@ -190,28 +273,33 @@ class Importer
             unset($this->indata['newFile']);
             unset($this->indata['newFileUid']);
         }
+
         $stepCurrent = '';
         if ($this->indata['back'] ?? false) {
-            $stepCurrent = $step['back'];
+            $stepCurrent = $step['back'] ?? '';
         } elseif ($this->indata['next'] ?? false) {
-            $stepCurrent = $step['next'];
+            $stepCurrent = $step['next'] ?? '';
         } elseif ($this->indata['update'] ?? false) {
             $stepCurrent = 'mapping';
         }
 
         if (strlen($this->indata['csv'] ?? '') > 0) {
             $this->indata['mode'] = 'csv';
-            $tempFile = $this->writeTempFile($this->indata['csv'] ?? '', $this->indata['newFile'] ?? '', $this->indata['newFileUid'] ?? 0);
+            $tempFile = $this->writeTempFile(
+                $this->indata['csv'] ?? '',
+                $this->indata['newFile'] ?? '',
+                (int)($this->indata['newFileUid'] ?? 0)
+            );
             $this->indata['newFile'] = $tempFile['newFile'];
             $this->indata['newFileUid'] = $tempFile['newFileUid'];
         } elseif (!empty($this->indata['newFile'])) {
             $this->indata['mode'] = 'file';
         } else {
-            unset($stepCurrent);
+            $stepCurrent = '';
         }
 
         // check if "email" is mapped
-		$error = [];
+        $error = [];
         if (isset($stepCurrent) && $stepCurrent === 'startImport') {
             $map = $this->indata['map'];
             // check noMap
@@ -226,18 +314,14 @@ class Importer
             }
         }
 
-        $out = '';
-		if(!isset($stepCurrent)) {
-			$stepCurrent = '';
-		}
         switch ($stepCurrent) {
             case 'conf':
                 $output['conf']['show'] = true;
                 $output['conf']['newFile'] = $this->indata['newFile'];
                 $output['conf']['newFileUid'] = $this->indata['newFileUid'];
 
-                $pagePermsClause3 = $beUser->getPagePermsClause(3);
-                $pagePermsClause1 = $beUser->getPagePermsClause(1);
+                $pagePermsClause3 = $this->beUser->getPagePermsClause(3);
+                $pagePermsClause1 = $this->beUser->getPagePermsClause(1);
                 // get list of sysfolder
                 // TODO: maybe only subtree von this->id??
 
@@ -255,10 +339,10 @@ class Importer
                 }
 
                 $optDelimiter = [
-                    ['val' => 'comma', 'text' => $this->getLanguageService()->getLL('mailgroup_import_separator_comma')],
-                    ['val' => 'semicolon', 'text' => $this->getLanguageService()->getLL('mailgroup_import_separator_semicolon')],
-                    ['val' => 'colon', 'text' => $this->getLanguageService()->getLL('mailgroup_import_separator_colon')],
-                    ['val' => 'tab', 'text' => $this->getLanguageService()->getLL('mailgroup_import_separator_tab')],
+                    ['val' => 'comma', 'text' => $this->languageService->sL($this->lllFile . ':mailgroup_import_separator_comma')],
+                    ['val' => 'semicolon', 'text' => $this->languageService->sL($this->lllFile . ':mailgroup_import_separator_semicolon')],
+                    ['val' => 'colon', 'text' => $this->languageService->sL($this->lllFile . ':mailgroup_import_separator_colon')],
+                    ['val' => 'tab', 'text' => $this->languageService->sL($this->lllFile . ':mailgroup_import_separator_tab')],
                 ];
 
                 $optEncap = [
@@ -275,7 +359,7 @@ class Importer
                 $output['conf']['disableInput'] = ($this->params['inputDisable'] ?? 0) == 1 ? true : false;
 
                 // show configuration
-                $output['subtitle'] = $this->getLanguageService()->getLL('mailgroup_import_header_conf');
+                $output['subtitle'] = $this->languageService->sL($this->lllFile . ':mailgroup_import_header_conf');
 
                 // get the all sysfolder
                 $output['conf']['storage'] = $optStorage;
@@ -336,7 +420,7 @@ class Importer
                 if (!isset($this->indata['charset'])) {
                     $this->indata['charset'] = 'ISO-8859-1';
                 }
-                $output['subtitle'] = $this->getLanguageService()->getLL('mailgroup_import_mapping_charset');
+                $output['subtitle'] = $this->languageService->sL($this->lllFile . ':mailgroup_import_mapping_charset');
 
                 $output['mapping']['charset'] = $charSets;
                 $output['mapping']['charsetSelected'] = $this->indata['charset'];
@@ -358,7 +442,7 @@ class Importer
                 }
 
                 // read tt_address TCA
-                $no_map = ['image', 'sys_language_uid', 'l10n_parent', 'l10n_diffsource', 't3_origuid', 'cruser_id', 'crdate', 'tstamp'];
+                $no_map = ['image', 'sys_language_uid', 'l10n_parent', 'l10n_diffsource', 't3_origuid', 'crdate', 'tstamp'];
                 $ttAddressFields = array_keys($GLOBALS['TCA']['tt_address']['columns']);
                 foreach ($no_map as $v) {
                     $ttAddressFields = ArrayUtility::removeArrayEntryByValue($ttAddressFields, $v);
@@ -367,14 +451,14 @@ class Importer
                 foreach ($ttAddressFields as $map) {
                     $mapFields[] = [
                         $map,
-                        str_replace(':', '', $this->getLanguageService()->sL($GLOBALS['TCA']['tt_address']['columns'][$map]['label'])),
+                        str_replace(':', '', $this->languageService->sL($GLOBALS['TCA']['tt_address']['columns'][$map]['label'])),
                     ];
                 }
                 // add 'no value'
-                array_unshift($mapFields, ['noMap', $this->getLanguageService()->getLL('mailgroup_import_mapping_mapTo')]);
+                array_unshift($mapFields, ['noMap', $this->languageService->sL($this->lllFile . ':mailgroup_import_mapping_mapTo')]);
                 $mapFields[] = [
                     'cats',
-                    $this->getLanguageService()->getLL('mailgroup_import_mapping_categories'),
+                    $this->languageService->sL($this->lllFile . ':mailgroup_import_mapping_categories')
                 ];
                 reset($csv_firstRow);
                 reset($csvData);
@@ -395,7 +479,7 @@ class Importer
                 }
 
                 // get categories
-                $temp['value'] = BackendUtility::getPagesTSconfig($this->parent->getId())['TCEFORM.']['sys_dmail_group.']['select_categories.']['PAGE_TSCONFIG_IDLIST'] ?? null;
+                $temp['value'] = BackendUtility::getPagesTSconfig($this->getId())['TCEFORM.']['sys_dmail_group.']['select_categories.']['PAGE_TSCONFIG_IDLIST'] ?? null;
                 if (is_numeric($temp['value'])) {
                     $rowCat = GeneralUtility::makeInstance(SysDmailCategoryRepository::class)->selectSysDmailCategoryByPid((int)$temp['value']);
                     if (!empty($rowCat)) {
@@ -444,7 +528,7 @@ class Importer
 
                 // show not imported record and reasons,
                 $result = $this->doImport($csvData);
-                $output['subtitle'] = $this->getLanguageService()->getLL('mailgroup_import_done');
+                $output['subtitle'] = $this->languageService->sL($this->lllFile . ':mailgroup_import_done');
 
                 $resultOrder = [];
                 if (!empty($this->params['resultOrder'])) {
@@ -468,7 +552,7 @@ class Importer
                     }
 
                     $output['startImport']['tables'][] = [
-                        'header' => $this->getLanguageService()->getLL('mailgroup_import_report_' . $order),
+                        'header' => $this->languageService->sL($this->lllFile . ':mailgroup_import_report_' . $order),
                         'rows' => $rowsTable,
                     ];
                 }
@@ -476,12 +560,18 @@ class Importer
                 // back button
                 if (is_array($this->indata['map'] ?? false)) {
                     foreach ($this->indata['map'] as $fieldNr => $fieldMapped) {
-                        $output['startImport']['hiddenMap'][] = ['name' => htmlspecialchars('CSV_IMPORT[map][' . $fieldNr . ']'), 'value' => htmlspecialchars($fieldMapped)];
+                        $output['startImport']['hiddenMap'][] = [
+                            'name' => htmlspecialchars('CSV_IMPORT[map][' . $fieldNr . ']'),
+                            'value' => htmlspecialchars($fieldMapped)
+                        ];
                     }
                 }
                 if (is_array($this->indata['cat'] ?? false)) {
                     foreach ($this->indata['cat'] as $k => $catUid) {
-                        $output['startImport']['hiddenCat'][] = ['name' => htmlspecialchars('CSV_IMPORT[cat][' . $k . ']'), 'value' => htmlspecialchars($catUid)];
+                        $output['startImport']['hiddenCat'][] = [
+                            'name' => htmlspecialchars('CSV_IMPORT[cat][' . $k . ']'),
+                            'value' => htmlspecialchars($catUid)
+                        ];
                     }
                 }
                 break;
@@ -489,56 +579,36 @@ class Importer
             case 'upload':
             default:
                 // show upload file form
-                $output['subtitle'] = $this->getLanguageService()->getLL('mailgroup_import_header_upload');
-                if ((($this->indata['mode'] ?? '') === 'file') && !(((strpos($currentFileInfo['file'], 'import') === false) ? 0 : 1) && ($currentFileInfo['realFileext'] === 'txt'))) {
+                $output['subtitle'] = $this->languageService->sL($this->lllFile . ':mailgroup_import_header_upload');
+
+                if (($this->indata['mode'] ?? '') === 'file') {
                     $output['upload']['current'] = true;
                     $file = $this->getFileById((int)$this->indata['newFileUid']);
                     if (is_object($file)) {
                         $output['upload']['fileInfo'] = [
                             'name' => $file->getName(),
                             'extension' => $file->getProperty('extension'),
-                            'size' => GeneralUtility::formatSize($file->getProperty('size')),
+                            'size' => trim(GeneralUtility::formatSize($file->getProperty('size'))),
                         ];
                     }
-                }
-
-                if (((strpos(($currentFileInfo['file'] ?? ''), 'import') === false) ? 0 : 1) && (($currentFileInfo['realFileext'] ?? '') === 'txt')) {
-                    $handleCsv = fopen($this->indata['newFile'], 'r');
-                    $this->indata['csv'] = fread($handleCsv, filesize($this->indata['newFile']));
-                    fclose($handleCsv);
                 }
 
                 $output['upload']['show'] = true;
                 $output['upload']['csv'] = htmlspecialchars($this->indata['csv'] ?? '');
                 $output['upload']['target'] = htmlspecialchars($this->userTempFolder());
-                $output['upload']['target_disabled'] = GeneralUtility::_POST('importNow') ? 'disabled' : '';
                 $output['upload']['newFile'] = $this->indata['newFile'] ?? '';
                 $output['upload']['newFileUid'] = $this->indata['newFileUid'] ?? 0;
         }
 
-        $output['title'] = $this->getLanguageService()->getLL('mailgroup_import') . BackendUtility::cshItem($this->cshTable ?? '', 'mailgroup_import');
-        $theOutput = sprintf('%s', $out);
+        $output['title'] = $this->languageService->sL($this->lllFile . ':mailgroup_import');
 
-        /**
-         *  Hook for displayImport
-         *  use it to manipulate the steps in the import process
-         */
-        $hookObjectsArr = [];
-        if (isset($GLOBALS['TYPO3_CONF_VARS']['EXTCONF']['direct_mail/mod3/class.tx_directmail_recipient_list.php']['displayImport']) &&
-            is_array($GLOBALS['TYPO3_CONF_VARS']['EXTCONF']['direct_mail/mod3/class.tx_directmail_recipient_list.php']['displayImport'])) {
-            foreach ($GLOBALS['TYPO3_CONF_VARS']['EXTCONF']['direct_mail/mod3/class.tx_directmail_recipient_list.php']['displayImport'] as $classRef) {
-                $hookObjectsArr[] = GeneralUtility::makeInstance($classRef);
-            }
-        }
-        if (count($hookObjectsArr)) {
-            foreach ($hookObjectsArr as $hookObj) {
-                if (method_exists($hookObj, 'displayImport')) {
-                    $theOutput = $hookObj->displayImport($this);
-                }
-            }
-        }
+         /** @var ImporterOutputEvent $event */
+         $event = $this->eventDispatcher->dispatch(
+            new ImporterOutputEvent($output)
+        );
+        $output = $event->getOutput();
 
-        return ['output' => $output, 'theOutput' => $theOutput];
+        return ['output' => $output];
     }
 
     /*****
@@ -644,7 +714,10 @@ class Importer
             $user = [];
             $userID = [];
 
-            $rows = GeneralUtility::makeInstance(TtAddressRepository::class)->selectTtAddressByPid((int)$this->indata['storage'], $this->indata['record_unique']);
+            $rows = GeneralUtility::makeInstance(TtAddressRepository::class)->selectTtAddressByPid(
+                (int)$this->indata['storage'],
+                $this->indata['record_unique']
+            );
 
             if (is_array($rows)) {
                 foreach ($rows as $row) {
@@ -664,7 +737,7 @@ class Importer
                         if ($this->indata['all_html']) {
                             $data['tt_address'][$userID[$foundUser[0]]]['module_sys_dmail_html'] = $this->indata['all_html'];
                         }
-                        if (is_array($this->indata['cat']) && !in_array('cats', $this->indata['map'])) {
+                        if (is_array($this->indata['cat'] ?? false) && !in_array('cats', $this->indata['map'])) {
                             if ($this->indata['add_cat']) {
                                 $rows = GeneralUtility::makeInstance(SysDmailTtAddressCategoryMmRepository::class)->selectUidsByUidLocal((int)$userID[$foundUser[0]]);
                                 if (is_array($rows)) {
@@ -706,12 +779,11 @@ class Importer
         }
 
         $resultImport['invalid_email'] = $invalidEmailCSV;
-        $resultImport['double'] = is_array($filteredCSV['double']) ? $filteredCSV['double'] : [];
+        $resultImport['double'] = is_array($filteredCSV['double'] ?? false) ? $filteredCSV['double'] : [];
 
         // start importing
         /* @var $dataHandler DataHandler */
         $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
-        $dataHandler->stripslashes_values = 0;
         //$dataHandler->enableLogging = 0;
         $dataHandler->start($data, []);
         $dataHandler->process_datamap();
@@ -721,8 +793,8 @@ class Importer
             foreach ($dataHandler->errorLog as $log) {
                 $logsStr .= $log . PHP_EOL;
             }
-            $message = $this->createFlashMessage($logsStr, 'Import errors', 2, false);
-            $this->messageQueue->addMessage($message);
+            $message = $this->createFlashMessage($logsStr, 'Import errors', ContextualFeedbackSeverity::ERROR, false);
+            $this->flashMessageQueue->addMessage($message);
         }
         /**
          * Hook for doImport Mail
@@ -751,7 +823,7 @@ class Importer
      * @param string $id Record ID
      * @param array $dataArray The data to be imported
      */
-    public function addDataArray(array &$data, $id, array $dataArray): void
+    public function addDataArray(array &$data, string $id, array $dataArray): void
     {
         $data['tt_address'][$id] = $dataArray;
         $data['tt_address'][$id]['pid'] = $this->indata['storage'];
@@ -790,13 +862,12 @@ class Importer
         $encaps = ($encaps === 'singleQuote') ? "'" : $encaps;
         $encaps = ($encaps === 'doubleQuote') ? '"' : $encaps;
 
-        ini_set('auto_detect_line_endings', true);
         $handle = fopen($fileAbsolutePath, 'r');
         if ($handle === false) {
             return $mydata;
         }
 
-        while (($data = fgetcsv($handle, 10000, $delimiter, $encaps)) !== false) {
+        while (($data = fgetcsv($handle, 10000, $delimiter, $encaps, '')) !== false) {
             // remove empty line in csv
             if ((count($data) >= 1)) {
                 $mydata[] = $data;
@@ -805,7 +876,6 @@ class Importer
         fclose($handle);
         reset($mydata);
         $mydata = $this->convCharset($mydata);
-        ini_set('auto_detect_line_endings', false);
         return $mydata;
     }
 
@@ -817,7 +887,7 @@ class Importer
      *
      * @return	array File content in array
      */
-    public function readExampleCSV($records = 3): array
+    public function readExampleCSV(int $records = 3): array
     {
         $mydata = [];
 
@@ -837,13 +907,12 @@ class Importer
         $encaps = ($encaps === 'singleQuote') ? "'" : $encaps;
         $encaps = ($encaps === 'doubleQuote') ? '"' : $encaps;
 
-        ini_set('auto_detect_line_endings', true);
         $handle = fopen($fileAbsolutePath, 'r');
         if ($handle === false) {
             return $mydata;
         }
 
-        while ((($data = fgetcsv($handle, 10000, $delimiter, $encaps)) !== false)) {
+        while ((($data = fgetcsv($handle, 10000, $delimiter, $encaps, '')) !== false)) {
             // remove empty line in csv
             if ((count($data) >= 1)) {
                 $mydata[] = $data;
@@ -856,7 +925,6 @@ class Importer
         fclose($handle);
         reset($mydata);
         $mydata = $this->convCharset($mydata);
-        ini_set('auto_detect_line_endings', false);
         return $mydata;
     }
 
@@ -874,7 +942,14 @@ class Importer
         if ($dbCharset != $this->indata['charset']) {
             $converter = GeneralUtility::makeInstance(CharsetConverter::class);
             foreach ($data as $k => $v) {
-                $data[$k] = $converter->conv($v, strtolower($this->indata['charset']), $dbCharset);
+                if(is_array($v)) {
+                    foreach($v as $k2 => $val) {
+                        $data[$k][$k2] = $converter->conv($val, strtolower($this->indata['charset']), $dbCharset);
+                    }
+                }
+                else {
+                    $data[$k] = $converter->conv($v, strtolower($this->indata['charset']), $dbCharset);
+                }
             }
         }
         return $data;
@@ -889,21 +964,20 @@ class Importer
     {
         $newfile = ['newFile' => '', 'newFileUid' => 0];
 
-        $userPermissions = $this->getBeUser()->getFilePermissions();
+        $userPermissions = $this->beUser->getFilePermissions();
         // Initializing:
         /* @var $extendedFileUtility ExtendedFileUtility */
         $extendedFileUtility = GeneralUtility::makeInstance(ExtendedFileUtility::class);
         $extendedFileUtility->setActionPermissions($userPermissions);
-        //https://docs.typo3.org/c/typo3/cms-core/11.5/en-us/Changelog/7.4/Deprecation-63603-ExtendedFileUtilitydontCheckForUniqueIsDeprecated.html
         $extendedFileUtility->setExistingFilesConflictMode(DuplicationBehavior::REPLACE);
 
         if (empty($this->indata['newFile'])) {
             // Checking referer / executing:
-            $refInfo = parse_url($this->parent->getHttpReferer());
-            $httpHost = $this->parent->getRequestHostOnly();
+            $refInfo = parse_url($this->getHttpReferer());
+            $httpHost = $this->getRequestHostOnly();
 
-            if ($httpHost != $refInfo['host'] && !$GLOBALS['TYPO3_CONF_VARS']['SYS']['doNotCheckReferer']) {
-                $extendedFileUtility->writeLog(0, 2, 1, 'Referer host "%s" and server host "%s" did not match!', [$refInfo['host'], $httpHost]);
+            if ($httpHost != ($refInfo['host'] ?? '') && empty($GLOBALS['TYPO3_CONF_VARS']['SYS']['doNotCheckReferer'])) {
+                $this->beUser->writeLog(SystemLogType::FILE, 0, 2, 1, 'Referer host "%s" and server host "%s" did not match!', [$refInfo['host'] ?? '', $httpHost]);
             } else {
                 // new file
                 $file['newfile']['target'] = $this->userTempFolder();
@@ -947,16 +1021,15 @@ class Importer
         $extendedFileUtility->setExistingFilesConflictMode(DuplicationBehavior::REPLACE);
 
         // Checking referer / executing:
-        $refInfo = parse_url($this->parent->getHttpReferer());
-        $httpHost = $this->parent->getRequestHostOnly();
+        $refInfo = parse_url($this->getHttpReferer());
+        $httpHost = $this->getRequestHostOnly();
 
-        if ($httpHost != $refInfo['host'] && !$GLOBALS['TYPO3_CONF_VARS']['SYS']['doNotCheckReferer']) {
-            $extendedFileUtility->writeLog(0, 2, 1, 'Referer host "%s" and server host "%s" did not match!', [$refInfo['host'], $httpHost]);
+        if ($httpHost != ($refInfo['host'] ?? '') && empty($GLOBALS['TYPO3_CONF_VARS']['SYS']['doNotCheckReferer'])) {
+            $this->beUser->writeLog(SystemLogType::FILE, 0, 2, 1, 'Referer host "%s" and server host "%s" did not match!', [$refInfo['host'] ?? '', $httpHost]);
         } else {
-            $file = GeneralUtility::_GP('file');
-            $extendedFileUtility->start($file);
-            $extendedFileUtility->setExistingFilesConflictMode(DuplicationBehavior::cast(DuplicationBehavior::REPLACE));
-            $tempFile = $extendedFileUtility->func_upload($file['upload']['1']);
+            $extendedFileUtility->start($this->csvFile);
+            $extendedFileUtility->setExistingFilesConflictMode(DuplicationBehavior::REPLACE);
+            $tempFile = $extendedFileUtility->func_upload($this->csvFile['upload']['1']);
 
             if (is_object($tempFile[0])) {
                 $storageConfig = $tempFile[0]->getStorage()->getConfiguration();
@@ -974,7 +1047,7 @@ class Importer
      * @param int $fileUid
      * @return \TYPO3\CMS\Core\Resource\File|bool
      */
-    private function getFileById(int $fileUid) //: \TYPO3\CMS\Core\Resource\File|bool
+    private function getFileById(int $fileUid): File|bool
     {
         $resourceFactory = GeneralUtility::makeInstance(ResourceFactory::class);
         try {
@@ -1004,9 +1077,12 @@ class Importer
      */
     public function userTempFolder(): string
     {
-        /** @var \TYPO3\CMS\Core\Resource\Folder $folder */
-        $folder = $this->getBeUser()->getDefaultUploadTemporaryFolder();
-        return $folder->getPublicUrl();
+        $defaultUploadFolderResolver = GeneralUtility::makeInstance(DefaultUploadFolderResolver::class);
+        $folder = $defaultUploadFolderResolver->resolve($this->beUser);
+        if (!$folder instanceof Folder) {
+            return '';
+        }
+        return (string)$folder->getPublicUrl();
     }
 
     /**
@@ -1018,50 +1094,13 @@ class Importer
         return $context->getPropertyFromAspect('date', 'timestamp');
     }
 
-    /**
-     * Returns LanguageService
-     *
-     * @return LanguageService
-     */
-    protected function getLanguageService(): LanguageService
+    public function getRequestHostOnly(): string
     {
-        return $GLOBALS['LANG'];
+        return $this->requestHostOnly;
     }
 
-    /**
-     * @return BackendUserAuthentication
-     */
-    protected function getBeUser(): BackendUserAuthentication
+    private function getHttpReferer(): string
     {
-        return $GLOBALS['BE_USER'];
-    }
-
-    protected function getMessageQueue(): FlashMessageQueue
-    {
-        $flashMessageService = GeneralUtility::makeInstance(FlashMessageService::class);
-        return $flashMessageService->getMessageQueueByIdentifier();
-    }
-
-    /**
-        https://api.typo3.org/11.5/class_t_y_p_o3_1_1_c_m_s_1_1_core_1_1_messaging_1_1_abstract_message.html
-        const 	NOTICE = -2
-        const 	INFO = -1
-        const 	OK = 0
-        const 	WARNING = 1
-        const 	ERROR = 2
-     * @param string $messageText
-     * @param string $messageHeader
-     * @param int $messageType
-     * @param bool $storeInSession
-     */
-    protected function createFlashMessage(string $messageText, string $messageHeader = '', int $messageType = 0, bool $storeInSession = false): FlashMessage
-    {
-        return GeneralUtility::makeInstance(
-            FlashMessage::class,
-            $messageText,
-            $messageHeader, // [optional] the header
-            $messageType, // [optional] the severity defaults to \TYPO3\CMS\Core\Messaging\FlashMessage::OK
-            $storeInSession // [optional] whether the message should be stored in the session or only in the \TYPO3\CMS\Core\Messaging\FlashMessageQueue object (default is false)
-        );
+        return $this->httpReferer;
     }
 }
