@@ -38,6 +38,7 @@ use TYPO3\CMS\Core\Messaging\FlashMessageQueue;
 use TYPO3\CMS\Core\Resource\DefaultUploadFolderResolver;
 use TYPO3\CMS\Core\Resource\Enum\DuplicationBehavior;
 use TYPO3\CMS\Core\Resource\File;
+use TYPO3\CMS\Core\Resource\Folder;
 use TYPO3\CMS\Core\Resource\ResourceFactory;
 use TYPO3\CMS\Core\SysLog\Type as SystemLogType;
 use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
@@ -94,7 +95,7 @@ final class ImporterController extends MainController
 
         $this->beUser = $this->getBackendUser();
 
-        $this->httpReferer = $request->getServerParams()['HTTP_REFERER'];
+        $this->httpReferer = (string)($request->getServerParams()['HTTP_REFERER'] ?? '');
 
         $normalizedParams = $request->getAttribute('normalizedParams');
         $this->requestHostOnly = $normalizedParams->getRequestHostOnly();
@@ -252,7 +253,7 @@ final class ImporterController extends MainController
         ];
 
         if (!empty($this->csvImport)) {
-            $this->indata = ($step['next'] === 'mapping') ? ($this->csvImport + $defaultConf) : $this->csvImport;
+            $this->indata = (($step['next'] ?? '') === 'mapping') ? ($this->csvImport + $defaultConf) : $this->csvImport;
         }
 
         if (empty($this->indata)) {
@@ -275,9 +276,9 @@ final class ImporterController extends MainController
 
         $stepCurrent = '';
         if ($this->indata['back'] ?? false) {
-            $stepCurrent = $step['back'];
+            $stepCurrent = $step['back'] ?? '';
         } elseif ($this->indata['next'] ?? false) {
-            $stepCurrent = $step['next'];
+            $stepCurrent = $step['next'] ?? '';
         } elseif ($this->indata['update'] ?? false) {
             $stepCurrent = 'mapping';
         }
@@ -976,7 +977,7 @@ final class ImporterController extends MainController
             $httpHost = $this->getRequestHostOnly();
 
             if ($httpHost != ($refInfo['host'] ?? '') && empty($GLOBALS['TYPO3_CONF_VARS']['SYS']['doNotCheckReferer'])) {
-                $this->beUser->writeLog(SystemLogType::FILE, 0, 2, 1, 'Referer host "%s" and server host "%s" did not match!', [$refInfo['host'], $httpHost]);
+                $this->beUser->writeLog(SystemLogType::FILE, 0, 2, 1, 'Referer host "%s" and server host "%s" did not match!', [$refInfo['host'] ?? '', $httpHost]);
             } else {
                 // new file
                 $file['newfile']['target'] = $this->userTempFolder();
@@ -1024,7 +1025,7 @@ final class ImporterController extends MainController
         $httpHost = $this->getRequestHostOnly();
 
         if ($httpHost != ($refInfo['host'] ?? '') && empty($GLOBALS['TYPO3_CONF_VARS']['SYS']['doNotCheckReferer'])) {
-            $this->beUser->writeLog(SystemLogType::FILE, 0, 2, 1, 'Referer host "%s" and server host "%s" did not match!', [$refInfo['host'], $httpHost]);
+            $this->beUser->writeLog(SystemLogType::FILE, 0, 2, 1, 'Referer host "%s" and server host "%s" did not match!', [$refInfo['host'] ?? '', $httpHost]);
         } else {
             $extendedFileUtility->start($this->csvFile);
             $extendedFileUtility->setExistingFilesConflictMode(DuplicationBehavior::REPLACE);
@@ -1077,9 +1078,11 @@ final class ImporterController extends MainController
     public function userTempFolder(): string
     {
         $defaultUploadFolderResolver = GeneralUtility::makeInstance(DefaultUploadFolderResolver::class);
-        /** @var \TYPO3\CMS\Core\Resource\Folder $folder */
         $folder = $defaultUploadFolderResolver->resolve($this->beUser);
-        return $folder->getPublicUrl();
+        if (!$folder instanceof Folder) {
+            return '';
+        }
+        return (string)$folder->getPublicUrl();
     }
 
     /**
