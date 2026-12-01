@@ -23,11 +23,18 @@ class FetchUtility
         $context = null;
         $applicationContext = Environment::getContext();
         if ($applicationContext->isDevelopment()) {
+            $globalVerify = filter_var(
+                $GLOBALS['TYPO3_CONF_VARS']['HTTP']['verify'] ?? true,
+                FILTER_VALIDATE_BOOLEAN,
+                FILTER_NULL_ON_FAILURE
+            );
+            $verifyPeer = $globalVerify === false ? false : Typo3ConfVarsUtility::getDMConfigSSLVerifyPeer();
+            $verifyPeerName = $globalVerify === false ? false : Typo3ConfVarsUtility::getDMConfigSSLVerifyPeerName();
             $context = stream_context_create(
                 [
                     'ssl' => [
-                        'verify_peer' => Typo3ConfVarsUtility::getDMConfigSSLVerifyPeer(),
-                        'verify_peer_name' => Typo3ConfVarsUtility::getDMConfigSSLVerifyPeerName(),
+                        'verify_peer' => $verifyPeer,
+                        'verify_peer_name' => $verifyPeerName,
                     ],
                 ]
             );
@@ -40,8 +47,8 @@ class FetchUtility
     {
         $context = [];
         $applicationContext = Environment::getContext();
-        if ($applicationContext->isDevelopment()) {
-            $context = ['verify' => Typo3ConfVarsUtility::getDMConfigSSLVerify()];
+        if ($applicationContext->isDevelopment() && !Typo3ConfVarsUtility::getDMConfigSSLVerify()) {
+            $context = ['verify' => false];
         }
 
         return GeneralUtility::makeInstance(RequestFactory::class)->request($url, 'GET', $context);
